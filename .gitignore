@@ -1,0 +1,51 @@
+# Dependencies
+node_modules/
+.pnp
+.pnp.js
+
+# Environment & Secrets (DB URLs, Redis URLs, JWT secrets)
+.env
+.env.local
+.env.*.local
+*.pem
+
+# TypeScript / Build Outputs
+dist/
+build/
+*.tsbuildinfo
+
+# Frontend (Next.js / Vite - Milestone 4)
+.next/
+out/
+.vercel
+
+# Logs & Runtime
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+pids/
+*.pid
+
+# Local Data & Sandbox Artifacts (Milestone 2 & 5)
+dump.rdb
+appendonlydir/
+postgres-data/
+redis-data/
+tmp/
+/judge-*
+
+# Testing & Load Testing (k6 / Coverage - Milestone 5)
+coverage/
+k6-results*.json
+k6-summary*.html
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+!.vscode/extensions.json
+.idea/
+*.swp
+*.swo
