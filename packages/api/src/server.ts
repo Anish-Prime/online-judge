@@ -7,18 +7,23 @@ import Redis from 'ioredis';
 import { and, asc, desc, eq } from 'drizzle-orm';
 import { z } from 'zod';
 import { db, problems, submissions, testCases } from '../../shared/src/db';
+import crypto from 'crypto';
 import {
   SUBMISSION_QUEUE_NAME,
   SubmissionJobPayload,
+  PlaygroundJobPayload,
   TERMINAL_STATUSES,
+  PLAYGROUND_TERMINAL_STATUSES,
   getSubmissionChannel,
+  getPlaygroundChannel,
+  getPlaygroundResultKey,
   redisConnection,
 } from '../../shared/src/queue';
 
 const app = Fastify({ logger: true });
 const rateLimitRedis = new Redis(redisConnection);
 
-const submissionQueue = new Queue<SubmissionJobPayload>(SUBMISSION_QUEUE_NAME, {
+const submissionQueue = new Queue<SubmissionJobPayload | PlaygroundJobPayload>(SUBMISSION_QUEUE_NAME, {
   connection: redisConnection,
   defaultJobOptions: {
     attempts: 2,
@@ -26,6 +31,12 @@ const submissionQueue = new Queue<SubmissionJobPayload>(SUBMISSION_QUEUE_NAME, {
     removeOnComplete: 500,
     removeOnFail: 500,
   },
+});
+
+const playgroundRunSchema = z.object({
+  language: z.enum(['cpp', 'python', 'javascript']),
+  sourceCode: z.string().min(1).max(65_536),
+  stdin: z.string().max(65_536).optional().default(''),
 });
 
 const createSubmissionSchema = z.object({
@@ -46,6 +57,91 @@ async function registerRoutes() {
     timeWindow: '1 minute',
     redis: rateLimitRedis,
   });
+
+  app.post(
+    '/playground/run',
+    {
+      config: {
+        rateLimit: {
+          max: 10,
+          timeWindow: '1 minute',
+        },
+      },
+    },
+    async (request, reply) => {
+      const parsed = playgroundRunSchema.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.status(400).send({ error: parsed.error.flatten() });
+      }
+
+      const runId = crypto.randomUUID();
+      await submissionQueue.add('playground', {
+        runId,
+        ...parsed.data,
+      });
+
+      return reply.status(202).send({ runId, status: 'QUEUED' });
+    }
+  );
+
+  app.get<{ Params: { id: string } }>(
+    '/playground/:id/stream',
+    async (request, reply) => {
+      const { id } = request.params;
+      const channel = getPlaygroundChannel(id);
+
+      reply.raw.writeHead(200, {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        Connection: 'keep-alive',
+        'Access-Control-Allow-Origin': '*',
+      });
+
+      const sendEvent = (data: unknown) => {
+        reply.raw.write(`data: ${JSON.stringify(data)}\n\n`);
+      };
+
+      const subClient = new Redis(redisConnection);
+      let closed = false;
+
+      const cleanup = async () => {
+        if (closed) return;
+        closed = true;
+        await subClient.unsubscribe(channel).catch(() => {});
+        await subClient.quit().catch(() => {});
+        reply.raw.end();
+      };
+
+      await subClient.subscribe(channel);
+
+      subClient.on('message', (_ch, message) => {
+        if (closed) return;
+        const parsed = JSON.parse(message);
+        sendEvent(parsed);
+        if (PLAYGROUND_TERMINAL_STATUSES.has(parsed.status)) {
+          void cleanup();
+        }
+      });
+
+      request.raw.on('close', () => {
+        void cleanup();
+      });
+
+      // Check Redis cache in case the job already finished
+      const cached = await rateLimitRedis.get(getPlaygroundResultKey(id));
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        sendEvent(parsed);
+        if (PLAYGROUND_TERMINAL_STATUSES.has(parsed.status)) {
+          await cleanup();
+        }
+      } else {
+        sendEvent({ runId: id, status: 'QUEUED' });
+      }
+
+      return reply;
+    }
+  );
 
   app.get('/problems', async () => {
     return db.select().from(problems);

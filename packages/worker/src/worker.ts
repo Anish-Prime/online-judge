@@ -7,7 +7,11 @@ import {
   SUBMISSION_QUEUE_NAME,
   SubmissionJobPayload,
   SubmissionStatusEvent,
+  PlaygroundJobPayload,
+  PlaygroundResultEvent,
   getSubmissionChannel,
+  getPlaygroundChannel,
+  getPlaygroundResultKey,
   redisConnection,
 } from '../../shared/src/queue';
 import { LanguageFactory, SupportedLanguage } from './strategies/language.strategy';
@@ -21,6 +25,42 @@ async function publishStatus(event: SubmissionStatusEvent) {
     getSubmissionChannel(event.submissionId),
     JSON.stringify(event)
   );
+}
+
+async function publishPlayground(event: PlaygroundResultEvent) {
+  const payload = JSON.stringify(event);
+  // Cache for 5 minutes so late SSE subscribers don't miss fast runs
+  await pubClient.set(getPlaygroundResultKey(event.runId), payload, 'EX', 300);
+  await pubClient.publish(getPlaygroundChannel(event.runId), payload);
+}
+
+async function processPlayground(job: Job<PlaygroundJobPayload>) {
+  const { runId, language, sourceCode, stdin } = job.data;
+
+  await publishPlayground({ runId, status: 'RUNNING' });
+
+  const strategy = LanguageFactory.getStrategy(language);
+  const result = await runBatchInSandbox({
+    strategy,
+    sourceCode,
+    testCases: [{ input: stdin, expectedOutput: '' }],
+    timeLimitMs: 3000,
+    memoryLimitMb: 256,
+  });
+
+  // In playground mode, both AC and WA mean the program exited cleanly (0)
+  const status =
+    result.verdict === 'AC' || result.verdict === 'WA' ? 'OK' : result.verdict;
+
+  await publishPlayground({
+    runId,
+    status,
+    stdout: result.testCaseResults[0]?.actualOutput ?? '',
+    stderr: result.errorOutput,
+    runtimeMs: result.maxRuntimeMs,
+  });
+
+  console.log(`[Worker] Playground ${runId} -> ${status} (${result.maxRuntimeMs}ms)`);
 }
 
 async function processSubmission(job: Job<SubmissionJobPayload>) {
@@ -98,9 +138,14 @@ async function processSubmission(job: Job<SubmissionJobPayload>) {
   );
 }
 
-const worker = new Worker<SubmissionJobPayload>(
+const worker = new Worker<SubmissionJobPayload | PlaygroundJobPayload>(
   SUBMISSION_QUEUE_NAME,
-  processSubmission,
+  async (job) => {
+    if (job.name === 'playground') {
+      return processPlayground(job as Job<PlaygroundJobPayload>);
+    }
+    return processSubmission(job as Job<SubmissionJobPayload>);
+  },
   {
     connection: redisConnection,
     concurrency: 2,
@@ -109,7 +154,7 @@ const worker = new Worker<SubmissionJobPayload>(
 
 worker.on('failed', async (job, err) => {
   console.error(`[Worker] Job ${job?.id} failed:`, err.message);
-  if (job?.data.submissionId) {
+  if (job?.name !== 'playground' && job?.data && 'submissionId' in job.data) {
     const submissionId = job.data.submissionId;
     await db
       .update(submissions)

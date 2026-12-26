@@ -1,6 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
 import Editor from '@monaco-editor/react';
-import { Play, CheckCircle2, XCircle, Clock, Loader2, Terminal } from 'lucide-react';
+import {
+  Play,
+  CheckCircle2,
+  XCircle,
+  Clock,
+  Loader2,
+  Terminal,
+  Maximize2,
+  Minimize2,
+  Code2,
+  BookOpen,
+} from 'lucide-react';
 
 const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:3000';
 
@@ -52,6 +63,13 @@ interface LiveVerdict {
   testCaseResults?: TestCaseResult[] | null;
 }
 
+interface PlaygroundResult {
+  status: string;
+  stdout?: string;
+  stderr?: string | null;
+  runtimeMs?: number;
+}
+
 const STARTER_CODE: Record<Language, string> = {
   cpp: `#include <iostream>
 using namespace std;
@@ -77,10 +95,12 @@ console.log((a + b).toString());
 };
 
 const TERMINAL_STATUSES = new Set(['AC', 'WA', 'TLE', 'MLE', 'CE', 'RE', 'IE']);
+const PLAYGROUND_TERMINAL_STATUSES = new Set(['OK', 'CE', 'TLE', 'MLE', 'RE', 'IE']);
 
 function getStatusBadge(status: string) {
   switch (status) {
     case 'AC':
+    case 'OK':
       return 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30';
     case 'QUEUED':
     case 'RUNNING':
@@ -91,6 +111,11 @@ function getStatusBadge(status: string) {
 }
 
 export default function App() {
+  const [mode, setMode] = useState<'problems' | 'playground'>('problems');
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [customStdin, setCustomStdin] = useState('');
+  const [playgroundResult, setPlaygroundResult] = useState<PlaygroundResult | null>(null);
+
   const [selectedCaseIdx, setSelectedCaseIdx] = useState(0);
   const [problems, setProblems] = useState<Problem[]>([]);
   const [selectedSlug, setSelectedSlug] = useState<string>('');
@@ -173,7 +198,6 @@ export default function App() {
       const { submissionId } = await res.json();
       setLiveVerdict({ submissionId, status: 'QUEUED' });
 
-      // Attach to real-time SSE stream
       const es = new EventSource(`${API_BASE}/submissions/${submissionId}/stream`);
       eventSourceRef.current = es;
 
@@ -199,6 +223,52 @@ export default function App() {
     }
   };
 
+  const handlePlaygroundRun = async () => {
+    setErrorMsg(null);
+    setSubmitting(true);
+    setPlaygroundResult({ status: 'QUEUED' });
+    eventSourceRef.current?.close();
+
+    try {
+      const res = await fetch(`${API_BASE}/playground/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          language,
+          sourceCode: code,
+          stdin: customStdin,
+        }),
+      });
+
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.message || err.error || `HTTP ${res.status}`);
+      }
+
+      const { runId } = await res.json();
+      const es = new EventSource(`${API_BASE}/playground/${runId}/stream`);
+      eventSourceRef.current = es;
+
+      es.onmessage = (event) => {
+        const payload: PlaygroundResult = JSON.parse(event.data);
+        setPlaygroundResult(payload);
+        if (PLAYGROUND_TERMINAL_STATUSES.has(payload.status)) {
+          es.close();
+          setSubmitting(false);
+        }
+      };
+
+      es.onerror = () => {
+        es.close();
+        setSubmitting(false);
+      };
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Execution failed');
+      setSubmitting(false);
+      setPlaygroundResult(null);
+    }
+  };
+
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-100 flex flex-col font-sans">
       {/* Top Navbar */}
@@ -209,25 +279,107 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-3">
-          <select
-            value={selectedSlug}
-            onChange={(e) => setSelectedSlug(e.target.value)}
-            className="bg-zinc-900 border border-zinc-700 rounded-md px-3 py-1.5 text-sm focus:outline-none focus:border-emerald-500"
-          >
-            {problems.map((p) => (
-              <option key={p.id} value={p.slug}>
-                {p.title} ({p.difficulty})
-              </option>
-            ))}
-          </select>
+          {/* Mode Switcher */}
+          <div className="flex bg-zinc-900 border border-zinc-800 rounded-md p-0.5 text-xs">
+            <button
+              onClick={() => setMode('problems')}
+              className={`flex items-center gap-1.5 px-3 py-1 rounded transition cursor-pointer ${
+                mode === 'problems'
+                  ? 'bg-zinc-800 text-zinc-100 font-medium'
+                  : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <BookOpen className="w-3.5 h-3.5" />
+              Problems
+            </button>
+            <button
+              onClick={() => setMode('playground')}
+              className={`flex items-center gap-1.5 px-3 py-1 rounded transition cursor-pointer ${
+                mode === 'playground'
+                  ? 'bg-zinc-800 text-zinc-100 font-medium'
+                  : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <Code2 className="w-3.5 h-3.5" />
+              Playground
+            </button>
+          </div>
+
+          {mode === 'problems' && (
+            <select
+              value={selectedSlug}
+              onChange={(e) => setSelectedSlug(e.target.value)}
+              className="bg-zinc-900 border border-zinc-700 rounded-md px-3 py-1.5 text-sm focus:outline-none focus:border-emerald-500"
+            >
+              {problems.map((p) => (
+                <option key={p.id} value={p.slug}>
+                  {p.title} ({p.difficulty})
+                </option>
+              ))}
+            </select>
+          )}
         </div>
       </header>
 
       {/* Main Split Pane */}
       <main className="flex-1 grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-zinc-800">
-        {/* Left Pane: Problem Description & Recent Submissions */}
+        {/* Left Pane: Playground I/O OR Problem Description */}
         <section className="p-6 overflow-y-auto space-y-6 max-h-[calc(100vh-3.5rem)]">
-          {activeProblem ? (
+          {mode === 'playground' ? (
+            <div className="space-y-4">
+              <div>
+                <h1 className="text-xl font-bold mb-1">Sandbox Playground</h1>
+                <p className="text-xs text-zinc-400">
+                  Run arbitrary code in an isolated Docker container (Limits: 3000 ms, 256 MB, no
+                  network).
+                </p>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-semibold text-zinc-300 uppercase tracking-wider">
+                  Standard Input (stdin)
+                </label>
+                <textarea
+                  value={customStdin}
+                  onChange={(e) => setCustomStdin(e.target.value)}
+                  placeholder="Enter custom input here (optional)..."
+                  rows={6}
+                  className="w-full bg-zinc-900 border border-zinc-800 rounded-lg p-3 text-xs font-mono text-zinc-200 focus:outline-none focus:border-emerald-500 resize-y"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-zinc-300 uppercase tracking-wider">
+                    Output
+                  </span>
+                  {playgroundResult && (
+                    <div className="flex items-center gap-3 text-xs">
+                      <span
+                        className={`px-2 py-0.5 rounded border font-semibold ${getStatusBadge(
+                          playgroundResult.status
+                        )}`}
+                      >
+                        {playgroundResult.status}
+                      </span>
+                      {playgroundResult.runtimeMs != null && (
+                        <span className="text-zinc-400">{playgroundResult.runtimeMs} ms</span>
+                      )}
+                    </div>
+                  )}
+                </div>
+                <pre className="min-h-[160px] max-h-[320px] overflow-auto bg-zinc-900 border border-zinc-800 rounded-lg p-3 text-xs font-mono text-zinc-200 whitespace-pre-wrap">
+                  {playgroundResult?.stderr
+                    ? playgroundResult.stderr
+                    : playgroundResult?.stdout ||
+                      (playgroundResult?.status === 'RUNNING' ||
+                      playgroundResult?.status === 'QUEUED'
+                        ? 'Executing in sandbox...'
+                        : 'Run your code to see output here.')}
+                </pre>
+              </div>
+            </div>
+          ) : activeProblem ? (
             <>
               <div>
                 <div className="flex items-center gap-3 mb-2">
@@ -323,7 +475,13 @@ export default function App() {
         </section>
 
         {/* Right Pane: Monaco Editor + Live Verdict */}
-        <section className="flex flex-col max-h-[calc(100vh-3.5rem)]">
+        <section
+          className={
+            isFullscreen
+              ? 'fixed inset-0 z-50 bg-zinc-950 flex flex-col'
+              : 'flex flex-col max-h-[calc(100vh-3.5rem)]'
+          }
+        >
           {/* Editor Toolbar */}
           <div className="h-12 border-b border-zinc-800 px-4 flex items-center justify-between bg-zinc-900/40">
             <select
@@ -336,18 +494,32 @@ export default function App() {
               <option value="javascript">JavaScript (Node 22)</option>
             </select>
 
-            <button
-              onClick={handleSubmit}
-              disabled={submitting || !activeProblem}
-              className="flex items-center gap-2 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold px-4 py-1.5 rounded-md transition cursor-pointer"
-            >
-              {submitting ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Play className="w-3.5 h-3.5" />
-              )}
-              {submitting ? 'Running...' : 'Submit'}
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={() => setIsFullscreen((f) => !f)}
+                title={isFullscreen ? 'Exit Full Screen' : 'Full Screen'}
+                className="p-1.5 rounded-md bg-zinc-900 border border-zinc-700 text-zinc-300 hover:text-white hover:border-zinc-500 transition cursor-pointer"
+              >
+                {isFullscreen ? (
+                  <Minimize2 className="w-3.5 h-3.5" />
+                ) : (
+                  <Maximize2 className="w-3.5 h-3.5" />
+                )}
+              </button>
+
+              <button
+                onClick={mode === 'playground' ? handlePlaygroundRun : handleSubmit}
+                disabled={submitting || (mode === 'problems' && !activeProblem)}
+                className="flex items-center gap-2 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold px-4 py-1.5 rounded-md transition cursor-pointer"
+              >
+                {submitting ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Play className="w-3.5 h-3.5" />
+                )}
+                {submitting ? 'Running...' : mode === 'playground' ? 'Run Code' : 'Submit'}
+              </button>
+            </div>
           </div>
 
           {/* Monaco Code Editor */}
@@ -367,130 +539,136 @@ export default function App() {
             />
           </div>
 
-          {/* Live Verdict Drawer */}
-          <div className="border-t border-zinc-800 bg-zinc-900/60 p-4 min-h-[120px]">
-            {errorMsg && (
-              <div className="text-xs text-rose-400 bg-rose-500/10 border border-rose-500/30 p-3 rounded-md">
-                {errorMsg}
-              </div>
-            )}
-
-            {liveVerdict ? (
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    {liveVerdict.status === 'AC' ? (
-                      <CheckCircle2 className="w-5 h-5 text-emerald-400" />
-                    ) : TERMINAL_STATUSES.has(liveVerdict.status) ? (
-                      <XCircle className="w-5 h-5 text-rose-400" />
-                    ) : (
-                      <Loader2 className="w-5 h-5 text-amber-400 animate-spin" />
-                    )}
-                    <span
-                      className={`text-sm font-bold px-2.5 py-0.5 rounded border ${getStatusBadge(
-                        liveVerdict.status
-                      )}`}
-                    >
-                      {liveVerdict.status}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center gap-4 text-xs text-zinc-400">
-                    {liveVerdict.totalTestCases != null && (
-                      <span>
-                        Passed: {liveVerdict.passedTestCases ?? 0}/{liveVerdict.totalTestCases}
-                      </span>
-                    )}
-                    {liveVerdict.runtimeMs != null && (
-                      <span className="flex items-center gap-1">
-                        <Clock className="w-3.5 h-3.5" />
-                        {liveVerdict.runtimeMs} ms
-                      </span>
-                    )}
-                  </div>
+          {/* Live Verdict Drawer (shown in Problems mode) */}
+          {mode === 'problems' && (
+            <div className="border-t border-zinc-800 bg-zinc-900/60 p-4 min-h-[120px] max-h-[40vh] overflow-y-auto">
+              {errorMsg && (
+                <div className="text-xs text-rose-400 bg-rose-500/10 border border-rose-500/30 p-3 rounded-md mb-2">
+                  {errorMsg}
                 </div>
+              )}
 
-                {liveVerdict.errorOutput && (
-                  <pre className="text-xs font-mono text-rose-300 bg-zinc-950 border border-zinc-800 p-3 rounded-md overflow-x-auto max-h-32">
-                    {liveVerdict.errorOutput}
-                  </pre>
-                )}
-
-                {liveVerdict.testCaseResults && liveVerdict.testCaseResults.length > 0 && (
-                  <div className="mt-3 space-y-3">
-                    {/* Case Selector Tabs */}
-                    <div className="flex flex-wrap gap-2">
-                      {liveVerdict.testCaseResults.map((tc, idx) => {
-                        const isPassed = tc.verdict === 'AC';
-                        const isSelected = idx === selectedCaseIdx;
-                        return (
-                          <button
-                            key={tc.index}
-                            onClick={() => setSelectedCaseIdx(idx)}
-                            className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium border transition cursor-pointer ${
-                              isSelected
-                                ? 'bg-zinc-800 border-zinc-600 text-zinc-100'
-                                : 'bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200'
-                            }`}
-                          >
-                            <span
-                              className={`w-1.5 h-1.5 rounded-full ${
-                                isPassed ? 'bg-emerald-400' : 'bg-rose-400'
-                              }`}
-                            />
-                            Case {tc.index}
-                          </button>
-                        );
-                      })}
+              {liveVerdict ? (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-2">
+                      {liveVerdict.status === 'AC' ? (
+                        <CheckCircle2 className="w-5 h-5 text-emerald-400" />
+                      ) : TERMINAL_STATUSES.has(liveVerdict.status) ? (
+                        <XCircle className="w-5 h-5 text-rose-400" />
+                      ) : (
+                        <Loader2 className="w-5 h-5 text-amber-400 animate-spin" />
+                      )}
+                      <span
+                        className={`text-sm font-bold px-2.5 py-0.5 rounded border ${getStatusBadge(
+                          liveVerdict.status
+                        )}`}
+                      >
+                        {liveVerdict.status}
+                      </span>
                     </div>
 
-                    {/* Selected Case I/O */}
-                    {(() => {
-                      const activeCase = liveVerdict.testCaseResults[selectedCaseIdx];
-                      if (!activeCase) return null;
-                      return (
-                        <div className="grid grid-cols-1 md:grid-cols-3 gap-2 text-xs font-mono">
-                          <div className="bg-zinc-950 border border-zinc-800 rounded p-2">
-                            <div className="text-zinc-500 font-sans mb-1">Input</div>
-                            <pre className="text-zinc-200 whitespace-pre-wrap">
-                              {activeCase.input || '(empty)'}
-                            </pre>
-                          </div>
-                          <div
-                            className={`bg-zinc-950 border rounded p-2 ${
-                              activeCase.verdict === 'AC' ? 'border-emerald-500/30' : 'border-rose-500/30'
-                            }`}
-                          >
-                            <div
-                              className={`font-sans mb-1 ${
-                                activeCase.verdict === 'AC' ? 'text-emerald-400' : 'text-rose-400'
+                    <div className="flex items-center gap-4 text-xs text-zinc-400">
+                      {liveVerdict.totalTestCases != null && (
+                        <span>
+                          Passed: {liveVerdict.passedTestCases ?? 0}/{liveVerdict.totalTestCases}
+                        </span>
+                      )}
+                      {liveVerdict.runtimeMs != null && (
+                        <span className="flex items-center gap-1">
+                          <Clock className="w-3.5 h-3.5" />
+                          {liveVerdict.runtimeMs} ms
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  {liveVerdict.errorOutput && (
+                    <pre className="text-xs font-mono text-rose-300 bg-zinc-950 border border-zinc-800 p-3 rounded-md overflow-x-auto max-h-32">
+                      {liveVerdict.errorOutput}
+                    </pre>
+                  )}
+
+                  {liveVerdict.testCaseResults && liveVerdict.testCaseResults.length > 0 && (
+                    <div className="mt-3 space-y-3">
+                      {/* Case Selector Tabs */}
+                      <div className="flex flex-wrap gap-2">
+                        {liveVerdict.testCaseResults.map((tc, idx) => {
+                          const isPassed = tc.verdict === 'AC';
+                          const isSelected = idx === selectedCaseIdx;
+                          return (
+                            <button
+                              key={tc.index}
+                              onClick={() => setSelectedCaseIdx(idx)}
+                              className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium border transition cursor-pointer ${
+                                isSelected
+                                  ? 'bg-zinc-800 border-zinc-600 text-zinc-100'
+                                  : 'bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200'
                               }`}
                             >
-                              Your Output
+                              <span
+                                className={`w-1.5 h-1.5 rounded-full ${
+                                  isPassed ? 'bg-emerald-400' : 'bg-rose-400'
+                                }`}
+                              />
+                              Case {tc.index}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {/* Selected Case I/O */}
+                      {(() => {
+                        const activeCase = liveVerdict.testCaseResults[selectedCaseIdx];
+                        if (!activeCase) return null;
+                        return (
+                          <div className="grid grid-cols-1 md:grid-cols-3 gap-2 text-xs font-mono">
+                            <div className="bg-zinc-950 border border-zinc-800 rounded p-2">
+                              <div className="text-zinc-500 font-sans mb-1">Input</div>
+                              <pre className="text-zinc-200 whitespace-pre-wrap">
+                                {activeCase.input || '(empty)'}
+                              </pre>
                             </div>
-                            <pre className="text-zinc-200 whitespace-pre-wrap">
-                              {activeCase.actualOutput || '(empty)'}
-                            </pre>
+                            <div
+                              className={`bg-zinc-950 border rounded p-2 ${
+                                activeCase.verdict === 'AC'
+                                  ? 'border-emerald-500/30'
+                                  : 'border-rose-500/30'
+                              }`}
+                            >
+                              <div
+                                className={`font-sans mb-1 ${
+                                  activeCase.verdict === 'AC'
+                                    ? 'text-emerald-400'
+                                    : 'text-rose-400'
+                                }`}
+                              >
+                                Your Output
+                              </div>
+                              <pre className="text-zinc-200 whitespace-pre-wrap">
+                                {activeCase.actualOutput || '(empty)'}
+                              </pre>
+                            </div>
+                            <div className="bg-zinc-950 border border-zinc-800 rounded p-2">
+                              <div className="text-zinc-500 font-sans mb-1">Expected Output</div>
+                              <pre className="text-zinc-200 whitespace-pre-wrap">
+                                {activeCase.expectedOutput || '(empty)'}
+                              </pre>
+                            </div>
                           </div>
-                          <div className="bg-zinc-950 border border-zinc-800 rounded p-2">
-                            <div className="text-zinc-500 font-sans mb-1">Expected Output</div>
-                            <pre className="text-zinc-200 whitespace-pre-wrap">
-                              {activeCase.expectedOutput || '(empty)'}
-                            </pre>
-                          </div>
-                        </div>
-                      );
-                    })()}
-                  </div>
-                )}
-              </div>
-            ) : (
-              <p className="text-xs text-zinc-500">
-                Write your solution above and click <strong>Submit</strong> to stream live execution
-                verdicts via SSE.
-              </p>
-            )}
-          </div>
+                        );
+                      })()}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <p className="text-xs text-zinc-500">
+                  Write your solution above and click <strong>Submit</strong> to stream live
+                  execution verdicts via SSE.
+                </p>
+              )}
+            </div>
+          )}
         </section>
       </main>
     </div>
