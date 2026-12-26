@@ -5,6 +5,7 @@ import os from 'os';
 import { Writable } from 'stream';
 import { LanguageStrategy } from '../strategies/language.strategy';
 import { evaluateVerdict, Verdict } from '../evaluator/verdict.evaluator';
+import type { TestCaseResult } from '../../../shared/src/queue';
 
 const docker = new Docker({ socketPath: '/var/run/docker.sock' });
 
@@ -45,10 +46,14 @@ export interface BatchExecutionResult {
   passedTestCases: number;
   totalTestCases: number;
   errorOutput: string | null;
+  testCaseResults: TestCaseResult[];
 }
 
 const MAX_OUTPUT_BYTES = 1024 * 1024; // 1 MB cap per stream
 const COMPILE_TIMEOUT_MS = 10_000;    // 10s cap to block C++ template bombs
+
+const truncate = (s: string, max = 500) =>
+  s.length > max ? s.slice(0, max) + '… (truncated)' : s;
 
 /** Writable stream that collects up to `maxBytes` and silently drops the rest */
 class CappedBufferStream extends Writable {
@@ -190,13 +195,17 @@ export async function runBatchInSandbox(
           errorOutput: compileRes.timedOut
             ? 'Compilation timed out'
             : compileRes.stderr || 'Compilation failed',
+          testCaseResults: [],
         };
       }
     }
 
-    // 4. Execute all test cases sequentially inside the same container (fail-fast)
+    // 4. Execute all test cases and record Input / Actual / Expected for each
+    let finalVerdict: Verdict = 'AC';
+    let firstErrorOutput: string | null = null;
     let maxRuntimeMs = 0;
     let passedCount = 0;
+    const testCaseResults: TestCaseResult[] = [];
 
     for (let i = 0; i < req.testCases.length; i++) {
       const runCmd = req.strategy.getRunCommand(`input_${i}.txt`);
@@ -209,25 +218,37 @@ export async function runBatchInSandbox(
 
       maxRuntimeMs = Math.max(maxRuntimeMs, evalResult.runtimeMs);
 
-      if (evalResult.verdict !== 'AC') {
-        return {
-          verdict: evalResult.verdict,
-          maxRuntimeMs,
-          passedTestCases: passedCount,
-          totalTestCases: req.testCases.length,
-          errorOutput: evalResult.errorOutput ?? null,
-        };
-      }
+      testCaseResults.push({
+        index: i + 1,
+        verdict: evalResult.verdict,
+        runtimeMs: evalResult.runtimeMs,
+        input: truncate(req.testCases[i].input),
+        expectedOutput: truncate(req.testCases[i].expectedOutput),
+        actualOutput: truncate(evalResult.actualOutput ?? res.stdout.trimEnd()),
+        errorOutput: evalResult.errorOutput ?? null,
+      });
 
-      passedCount++;
+      if (evalResult.verdict === 'AC') {
+        passedCount++;
+      } else {
+        if (finalVerdict === 'AC') {
+          finalVerdict = evalResult.verdict;
+          firstErrorOutput = evalResult.errorOutput ?? null;
+        }
+        // TLE/MLE kills the container, so no further exec calls are possible
+        if (evalResult.verdict === 'TLE' || evalResult.verdict === 'MLE') {
+          break;
+        }
+      }
     }
 
     return {
-      verdict: 'AC',
+      verdict: finalVerdict,
       maxRuntimeMs,
       passedTestCases: passedCount,
       totalTestCases: req.testCases.length,
-      errorOutput: null,
+      errorOutput: firstErrorOutput,
+      testCaseResults,
     };
   } finally {
     if (container) {
@@ -249,7 +270,7 @@ export async function runInSandbox(req: ExecutionRequest): Promise<ExecutionResu
 
   return {
     exitCode: batch.verdict === 'RE' ? 1 : 0,
-    stdout: '', // Not needed by adversarial suite except AC/WA
+    stdout: batch.testCaseResults[0]?.actualOutput ?? '',
     stderr: batch.errorOutput ?? '',
     oomKilled: batch.verdict === 'MLE',
     timedOut: batch.verdict === 'TLE',

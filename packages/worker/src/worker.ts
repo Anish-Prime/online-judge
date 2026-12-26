@@ -13,6 +13,7 @@ import {
 import { LanguageFactory, SupportedLanguage } from './strategies/language.strategy';
 import { runBatchInSandbox } from './sandbox/sandbox.runner';
 
+
 const pubClient = new Redis(redisConnection);
 
 async function publishStatus(event: SubmissionStatusEvent) {
@@ -77,6 +78,7 @@ async function processSubmission(job: Job<SubmissionJobPayload>) {
       runtimeMs: result.maxRuntimeMs,
       passedTestCases: result.passedTestCases,
       errorOutput: result.errorOutput,
+      testCaseResults: result.testCaseResults,
       completedAt: new Date(),
     })
     .where(eq(submissions.id, submissionId));
@@ -88,6 +90,7 @@ async function processSubmission(job: Job<SubmissionJobPayload>) {
     passedTestCases: result.passedTestCases,
     totalTestCases: result.totalTestCases,
     errorOutput: result.errorOutput,
+    testCaseResults: result.testCaseResults,
   });
 
   console.log(

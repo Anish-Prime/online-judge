@@ -7,7 +7,9 @@ import {
   boolean,
   timestamp,
   index,
+  jsonb,
 } from 'drizzle-orm/pg-core';
+import type { TestCaseResult } from '../queue';
 
 export const problems = pgTable('problems', {
   id: uuid('id').defaultRandom().primaryKey(),
@@ -46,6 +48,7 @@ export const submissions = pgTable(
     passedTestCases: integer('passed_test_cases').notNull().default(0),
     totalTestCases: integer('total_test_cases').notNull().default(0),
     errorOutput: text('error_output'),
+    testCaseResults: jsonb('test_case_results').$type<TestCaseResult[]>(),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow(),
     completedAt: timestamp('completed_at', { withTimezone: true }),
   },

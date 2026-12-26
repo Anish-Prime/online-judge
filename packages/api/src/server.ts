@@ -1,11 +1,12 @@
 import 'dotenv/config';
 import Fastify from 'fastify';
+import cors from '@fastify/cors';
 import rateLimit from '@fastify/rate-limit';
 import { Queue } from 'bullmq';
 import Redis from 'ioredis';
-import { eq } from 'drizzle-orm';
+import { and, asc, desc, eq } from 'drizzle-orm';
 import { z } from 'zod';
-import { db, problems, submissions } from '../../shared/src/db';
+import { db, problems, submissions, testCases } from '../../shared/src/db';
 import {
   SUBMISSION_QUEUE_NAME,
   SubmissionJobPayload,
@@ -34,7 +35,12 @@ const createSubmissionSchema = z.object({
 });
 
 async function registerRoutes() {
-  // Distributed Redis-backed rate limiter (defaults to generous global limit)
+  // 1. Register CORS first so every route gets CORS headers
+  await app.register(cors, {
+    origin: true, // Restrict to your deployed frontend domain in Milestone 5
+  });
+
+  // 2. Distributed Redis-backed rate limiter
   await app.register(rateLimit, {
     max: 100,
     timeWindow: '1 minute',
@@ -43,6 +49,40 @@ async function registerRoutes() {
 
   app.get('/problems', async () => {
     return db.select().from(problems);
+  });
+
+  app.get<{ Params: { slug: string } }>('/problems/:slug', async (request, reply) => {
+    const [problem] = await db
+      .select()
+      .from(problems)
+      .where(eq(problems.slug, request.params.slug));
+
+    if (!problem) {
+      return reply.status(404).send({ error: 'Problem not found' });
+    }
+
+    const samples = await db
+      .select()
+      .from(testCases)
+      .where(and(eq(testCases.problemId, problem.id), eq(testCases.isSample, true)))
+      .orderBy(asc(testCases.orderIndex));
+
+    const recentSubmissions = await db
+      .select({
+        id: submissions.id,
+        language: submissions.language,
+        status: submissions.status,
+        runtimeMs: submissions.runtimeMs,
+        passedTestCases: submissions.passedTestCases,
+        totalTestCases: submissions.totalTestCases,
+        createdAt: submissions.createdAt,
+      })
+      .from(submissions)
+      .where(eq(submissions.problemId, problem.id))
+      .orderBy(desc(submissions.createdAt))
+      .limit(10);
+
+    return { problem, samples, recentSubmissions };
   });
 
   app.post(
@@ -138,8 +178,8 @@ async function registerRoutes() {
 
       subClient.on('message', (_ch, message) => {
         if (closed) return;
-        sendEvent(JSON.parse(message));
         const parsed = JSON.parse(message);
+        sendEvent(parsed);
         if (TERMINAL_STATUSES.has(parsed.status)) {
           void cleanup();
         }
@@ -168,6 +208,7 @@ async function registerRoutes() {
         passedTestCases: current.passedTestCases,
         totalTestCases: current.totalTestCases,
         errorOutput: current.errorOutput,
+        testCaseResults: current.testCaseResults,
       });
 
       if (TERMINAL_STATUSES.has(current.status)) {
