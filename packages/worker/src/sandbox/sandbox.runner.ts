@@ -2,7 +2,9 @@ import Docker from 'dockerode';
 import fs from 'fs/promises';
 import path from 'path';
 import os from 'os';
+import { Writable } from 'stream';
 import { LanguageStrategy } from '../strategies/language.strategy';
+import { evaluateVerdict, Verdict } from '../evaluator/verdict.evaluator';
 
 const docker = new Docker({ socketPath: '/var/run/docker.sock' });
 
@@ -24,84 +26,210 @@ export interface ExecutionResult {
   runtimeMs: number;
 }
 
-const MAX_OUTPUT_BYTES = 1024 * 1024; // Cap stdout/stderr at 1 MB to protect Node memory
-const CE_SENTINEL = '__JUDGE_COMPILE_ERROR__';
+export interface BatchTestCase {
+  input: string;
+  expectedOutput: string;
+}
 
-export async function runInSandbox(req: ExecutionRequest): Promise<ExecutionResult> {
+export interface BatchExecutionRequest {
+  strategy: LanguageStrategy;
+  sourceCode: string;
+  testCases: BatchTestCase[];
+  timeLimitMs: number;
+  memoryLimitMb: number;
+}
+
+export interface BatchExecutionResult {
+  verdict: Verdict;
+  maxRuntimeMs: number;
+  passedTestCases: number;
+  totalTestCases: number;
+  errorOutput: string | null;
+}
+
+const MAX_OUTPUT_BYTES = 1024 * 1024; // 1 MB cap per stream
+const COMPILE_TIMEOUT_MS = 10_000;    // 10s cap to block C++ template bombs
+
+/** Writable stream that collects up to `maxBytes` and silently drops the rest */
+class CappedBufferStream extends Writable {
+  private chunks: Buffer[] = [];
+  private totalBytes = 0;
+
+  constructor(private readonly maxBytes: number) {
+    super();
+  }
+
+  _write(chunk: Buffer, _encoding: BufferEncoding, callback: () => void) {
+    if (this.totalBytes < this.maxBytes) {
+      const remaining = this.maxBytes - this.totalBytes;
+      const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+      this.chunks.push(slice);
+      this.totalBytes += slice.length;
+    }
+    callback();
+  }
+
+  toString(): string {
+    return Buffer.concat(this.chunks).toString('utf8');
+  }
+}
+
+async function execCommand(
+  container: Docker.Container,
+  cmd: string,
+  timeoutMs: number
+): Promise<{
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  oomKilled: boolean;
+  runtimeMs: number;
+}> {
+  const exec = await container.exec({
+    Cmd: ['sh', '-c', cmd],
+    AttachStdout: true,
+    AttachStderr: true,
+  });
+
+  const stdoutStream = new CappedBufferStream(MAX_OUTPUT_BYTES);
+  const stderrStream = new CappedBufferStream(MAX_OUTPUT_BYTES);
+
+  const startTime = performance.now();
+  const stream = await exec.start({ hijack: true, stdin: false });
+  docker.modem.demuxStream(stream, stdoutStream, stderrStream);
+
+  let timedOut = false;
+  const timeoutHandle = setTimeout(async () => {
+    timedOut = true;
+    await container.kill().catch(() => {});
+  }, timeoutMs);
+
+  await new Promise<void>((resolve) => {
+    stream.on('end', resolve);
+    stream.on('close', resolve);
+    stream.on('error', resolve);
+  });
+
+  clearTimeout(timeoutHandle);
+  const runtimeMs = Math.round(performance.now() - startTime);
+
+  const [execInspect, containerInspect] = await Promise.all([
+    exec.inspect(),
+    container.inspect().catch(() => null),
+  ]);
+
+  const exitCode = execInspect.ExitCode ?? 1;
+  const oomKilled =
+    Boolean(containerInspect?.State?.OOMKilled) || (!timedOut && exitCode === 137);
+
+  return {
+    exitCode,
+    stdout: stdoutStream.toString(),
+    stderr: stderrStream.toString(),
+    timedOut,
+    oomKilled,
+    runtimeMs,
+  };
+}
+
+export async function runBatchInSandbox(
+  req: BatchExecutionRequest
+): Promise<BatchExecutionResult> {
   const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'judge-'));
   let container: Docker.Container | null = null;
 
   try {
-    // 1. Write source code and input to host temp directory
+    // 1. Write source code and all test case inputs to host temp directory
     await fs.chmod(workDir, 0o755);
-    await fs.writeFile(path.join(workDir, req.strategy.sourceFileName), req.sourceCode, { mode: 0o644 });
-    await fs.writeFile(path.join(workDir, 'input.txt'), req.input, { mode: 0o644 });
+    await fs.writeFile(
+      path.join(workDir, req.strategy.sourceFileName),
+      req.sourceCode,
+      { mode: 0o644 }
+    );
 
-    // 2. Build the shell command (compile if needed, emit sentinel on CE, then run)
-    const compileCmd = req.strategy.getCompileCommand();
-    const runCmd = req.strategy.getRunCommand('input.txt');
-    const fullCmd = compileCmd
-      ? `(${compileCmd}) || { echo "${CE_SENTINEL}" >&2; exit 1; } && ${runCmd}`
-      : runCmd;
+    await Promise.all(
+      req.testCases.map((tc, idx) =>
+        fs.writeFile(path.join(workDir, `input_${idx}.txt`), tc.input, { mode: 0o644 })
+      )
+    );
 
     const memoryBytes = req.memoryLimitMb * 1024 * 1024;
 
-    // 3. Create hardened ephemeral container
+    // 2. Start ONE hardened ephemeral container kept alive by `sleep`
     container = await docker.createContainer({
       Image: req.strategy.image,
-      Cmd: ['sh', '-c', fullCmd],
+      Cmd: ['sleep', '300'],
       NetworkDisabled: true,
       WorkingDir: '/sandbox',
       HostConfig: {
-        Binds: [`${workDir}:/sandbox:ro`], // Mount code & input READ-ONLY
+        Binds: [`${workDir}:/sandbox:ro`],
         ReadonlyRootfs: true,
         Tmpfs: { '/tmp': 'rw,exec,nosuid,size=64m' },
         Memory: memoryBytes,
-        MemorySwap: memoryBytes, // Disable swap so OOM triggers accurately
-        NanoCpus: 500_000_000,   // 0.5 vCPU
-        PidsLimit: 64,           // Defeat fork bombs
+        MemorySwap: memoryBytes,
+        NanoCpus: 500_000_000,
+        PidsLimit: 64,
         CapDrop: ['ALL'],
         SecurityOpt: ['no-new-privileges'],
       },
     });
 
-    const startTime = performance.now();
     await container.start();
 
-    // 4. Enforce wall-clock timeout
-    let timedOut = false;
-    const timeoutHandle = setTimeout(async () => {
-      timedOut = true;
-      try {
-        await container?.kill();
-      } catch {
-        // Container may have already exited
+    // 3. Compile ONCE (if compiled language)
+    const compileCmd = req.strategy.getCompileCommand();
+    if (compileCmd) {
+      const compileRes = await execCommand(container, compileCmd, COMPILE_TIMEOUT_MS);
+      if (compileRes.timedOut || compileRes.exitCode !== 0) {
+        return {
+          verdict: 'CE',
+          maxRuntimeMs: 0,
+          passedTestCases: 0,
+          totalTestCases: req.testCases.length,
+          errorOutput: compileRes.timedOut
+            ? 'Compilation timed out'
+            : compileRes.stderr || 'Compilation failed',
+        };
       }
-    }, req.timeLimitMs);
+    }
 
-    const waitResult = await container.wait();
-    clearTimeout(timeoutHandle);
-    const runtimeMs = Math.round(performance.now() - startTime);
+    // 4. Execute all test cases sequentially inside the same container (fail-fast)
+    let maxRuntimeMs = 0;
+    let passedCount = 0;
 
-    // 5. Inspect for OOMKilled and collect demultiplexed logs
-    const inspectData = await container.inspect();
-    const { stdout, stderr } = await collectLogs(container, MAX_OUTPUT_BYTES);
+    for (let i = 0; i < req.testCases.length; i++) {
+      const runCmd = req.strategy.getRunCommand(`input_${i}.txt`);
+      const res = await execCommand(container, runCmd, req.timeLimitMs);
 
-    // 6. Detect compilation error via sentinel and strip it from stderr
-    const compileError = Boolean(compileCmd && stderr.includes(CE_SENTINEL));
-    const cleanStderr = compileError ? stderr.replace(CE_SENTINEL, '').trim() : stderr;
+      const evalResult = evaluateVerdict(
+        { ...res, compileError: false },
+        req.testCases[i].expectedOutput
+      );
+
+      maxRuntimeMs = Math.max(maxRuntimeMs, evalResult.runtimeMs);
+
+      if (evalResult.verdict !== 'AC') {
+        return {
+          verdict: evalResult.verdict,
+          maxRuntimeMs,
+          passedTestCases: passedCount,
+          totalTestCases: req.testCases.length,
+          errorOutput: evalResult.errorOutput ?? null,
+        };
+      }
+
+      passedCount++;
+    }
 
     return {
-      exitCode: waitResult.StatusCode,
-      stdout,
-      stderr: cleanStderr,
-      oomKilled: Boolean(inspectData.State.OOMKilled),
-      timedOut,
-      compileError,
-      runtimeMs,
+      verdict: 'AC',
+      maxRuntimeMs,
+      passedTestCases: passedCount,
+      totalTestCases: req.testCases.length,
+      errorOutput: null,
     };
   } finally {
-    // 7. Guaranteed cleanup of container and temp files
     if (container) {
       await container.remove({ force: true }).catch(() => {});
     }
@@ -109,36 +237,23 @@ export async function runInSandbox(req: ExecutionRequest): Promise<ExecutionResu
   }
 }
 
-async function collectLogs(
-  container: Docker.Container,
-  maxBytes: number
-): Promise<{ stdout: string; stderr: string }> {
-  const stream = await container.logs({ stdout: true, stderr: true, follow: false });
-  const stdoutChunks: Buffer[] = [];
-  const stderrChunks: Buffer[] = [];
-  let stdoutLen = 0;
-  let stderrLen = 0;
-
-  // Docker multiplexes stdout/stderr with an 8-byte header per frame
-  const buf = Buffer.isBuffer(stream) ? stream : Buffer.from(stream as string);
-  let offset = 0;
-  while (offset + 8 <= buf.length) {
-    const streamType = buf[offset]; // 1 = stdout, 2 = stderr
-    const payloadSize = buf.readUInt32BE(offset + 4);
-    const payload = buf.subarray(offset + 8, offset + 8 + payloadSize);
-    offset += 8 + payloadSize;
-
-    if (streamType === 1 && stdoutLen < maxBytes) {
-      stdoutChunks.push(payload.subarray(0, maxBytes - stdoutLen));
-      stdoutLen += payload.length;
-    } else if (streamType === 2 && stderrLen < maxBytes) {
-      stderrChunks.push(payload.subarray(0, maxBytes - stderrLen));
-      stderrLen += payload.length;
-    }
-  }
+/** Single-test-case wrapper (keeps test-adversarial.ts working as-is) */
+export async function runInSandbox(req: ExecutionRequest): Promise<ExecutionResult> {
+  const batch = await runBatchInSandbox({
+    strategy: req.strategy,
+    sourceCode: req.sourceCode,
+    testCases: [{ input: req.input, expectedOutput: '' }],
+    timeLimitMs: req.timeLimitMs,
+    memoryLimitMb: req.memoryLimitMb,
+  });
 
   return {
-    stdout: Buffer.concat(stdoutChunks).toString('utf8'),
-    stderr: Buffer.concat(stderrChunks).toString('utf8'),
+    exitCode: batch.verdict === 'RE' ? 1 : 0,
+    stdout: '', // Not needed by adversarial suite except AC/WA
+    stderr: batch.errorOutput ?? '',
+    oomKilled: batch.verdict === 'MLE',
+    timedOut: batch.verdict === 'TLE',
+    compileError: batch.verdict === 'CE',
+    runtimeMs: batch.maxRuntimeMs,
   };
 }

@@ -8,8 +8,7 @@ import {
   redisConnection,
 } from '../../shared/src/queue';
 import { LanguageFactory, SupportedLanguage } from './strategies/language.strategy';
-import { runInSandbox } from './sandbox/sandbox.runner';
-import { evaluateVerdict, Verdict } from './evaluator/verdict.evaluator';
+import { runBatchInSandbox } from './sandbox/sandbox.runner';
 
 async function processSubmission(job: Job<SubmissionJobPayload>) {
   const { submissionId } = job.data;
@@ -34,7 +33,6 @@ async function processSubmission(job: Job<SubmissionJobPayload>) {
     .where(eq(testCases.problemId, problem.id))
     .orderBy(asc(testCases.orderIndex));
 
-  // Mark as RUNNING
   await db
     .update(submissions)
     .set({ status: 'RUNNING', totalTestCases: cases.length })
@@ -42,44 +40,31 @@ async function processSubmission(job: Job<SubmissionJobPayload>) {
 
   const strategy = LanguageFactory.getStrategy(submission.language as SupportedLanguage);
 
-  let finalVerdict: Verdict = 'AC';
-  let maxRuntimeMs = 0;
-  let passedCount = 0;
-  let errorOutput: string | null = null;
-
-  for (const tc of cases) {
-    const exec = await runInSandbox({
-      strategy,
-      sourceCode: submission.sourceCode,
+  const result = await runBatchInSandbox({
+    strategy,
+    sourceCode: submission.sourceCode,
+    testCases: cases.map((tc) => ({
       input: tc.input,
-      timeLimitMs: problem.timeLimitMs,
-      memoryLimitMb: problem.memoryLimitMb,
-    });
+      expectedOutput: tc.expectedOutput,
+    })),
+    timeLimitMs: problem.timeLimitMs,
+    memoryLimitMb: problem.memoryLimitMb,
+  });
 
-    const evalResult = evaluateVerdict(exec, tc.expectedOutput);
-    maxRuntimeMs = Math.max(maxRuntimeMs, evalResult.runtimeMs);
-
-    if (evalResult.verdict !== 'AC') {
-      finalVerdict = evalResult.verdict;
-      errorOutput = evalResult.errorOutput ?? null;
-      break; // Fail fast on first non-AC test case
-    }
-    passedCount++;
-  }
-
-  // Persist final verdict
   await db
     .update(submissions)
     .set({
-      status: finalVerdict,
-      runtimeMs: maxRuntimeMs,
-      passedTestCases: passedCount,
-      errorOutput,
+      status: result.verdict,
+      runtimeMs: result.maxRuntimeMs,
+      passedTestCases: result.passedTestCases,
+      errorOutput: result.errorOutput,
       completedAt: new Date(),
     })
     .where(eq(submissions.id, submissionId));
 
-  console.log(`[Worker] Submission ${submissionId} -> ${finalVerdict} (${passedCount}/${cases.length}, ${maxRuntimeMs}ms)`);
+  console.log(
+    `[Worker] Submission ${submissionId} -> ${result.verdict} (${result.passedTestCases}/${result.totalTestCases}, max ${result.maxRuntimeMs}ms)`
+  );
 }
 
 const worker = new Worker<SubmissionJobPayload>(
@@ -87,7 +72,7 @@ const worker = new Worker<SubmissionJobPayload>(
   processSubmission,
   {
     connection: redisConnection,
-    concurrency: 2, // Limit concurrent Docker containers to protect host CPU/RAM
+    concurrency: 2,
   }
 );
 
@@ -101,7 +86,6 @@ worker.on('failed', async (job, err) => {
   }
 });
 
-// Graceful shutdown: finish active containers before exiting
 const shutdown = async () => {
   console.log('[Worker] Shutting down gracefully...');
   await worker.close();
