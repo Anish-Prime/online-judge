@@ -55,7 +55,7 @@ async function registerRoutes() {
 
   // 2. Distributed Redis-backed rate limiter
   await app.register(rateLimit, {
-    max: 100,
+    max: Number(process.env.RATE_LIMIT_MAX) || 100,
     timeWindow: '1 minute',
     redis: rateLimitRedis,
   });
@@ -188,7 +188,7 @@ async function registerRoutes() {
     {
       config: {
         rateLimit: {
-          max: 10, // Strict cap on code execution submissions per IP
+          max: Number(process.env.RATE_LIMIT_MAX) || 10, // Strict cap on code execution submissions per IP
           timeWindow: '1 minute',
         },
       },
