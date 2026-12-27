@@ -20,7 +20,7 @@ import {
   redisConnection,
 } from '../../shared/src/queue';
 
-const app = Fastify({ logger: true });
+const app = Fastify({ logger: true, trustProxy: true });
 const rateLimitRedis = new Redis(redisConnection);
 
 const submissionQueue = new Queue<SubmissionJobPayload | PlaygroundJobPayload>(SUBMISSION_QUEUE_NAME, {
@@ -45,10 +45,12 @@ const createSubmissionSchema = z.object({
   sourceCode: z.string().min(1).max(65_536),
 });
 
+const ALLOWED_ORIGINS = ['https://code.anishprime.in', 'http://localhost:5173'];
+
 async function registerRoutes() {
   // 1. Register CORS first so every route gets CORS headers
   await app.register(cors, {
-    origin: true, // Restrict to your deployed frontend domain in Milestone 5
+    origin: ALLOWED_ORIGINS, // Restrict to your deployed frontend domain in Milestone 5
   });
 
   // 2. Distributed Redis-backed rate limiter
