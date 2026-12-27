@@ -1,0 +1,78 @@
+name: CI — Build & Adversarial Sandbox Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  web-build:
+    name: Frontend Typecheck & Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: packages/web/package-lock.json
+
+      - name: Install web dependencies
+        working-directory: packages/web
+        run: npm ci
+
+      - name: Build production bundle
+        working-directory: packages/web
+        run: npm run build
+
+  sandbox-tests:
+    name: Docker Sandbox Adversarial Suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install root & worker dependencies
+        run: |
+          npm ci
+          cd packages/worker && npm install
+
+      - name: Build hardened sandbox images
+        run: |
+          docker build -t judge-cpp -f docker/cpp.Dockerfile docker/
+          docker build -t judge-python -f docker/python.Dockerfile docker/
+          docker build -t judge-js -f docker/js.Dockerfile docker/
+
+      - name: Run 8 adversarial sandbox tests
+        run: npx tsx packages/worker/src/test-adversarial.ts
+
+  deploy-backend:
+    name: Deploy Backend to Azure VM
+    needs: [web-build, sandbox-tests]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Pull & Restart Services on Azure VM
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.AZURE_VM_HOST }}
+          username: ${{ secrets.AZURE_VM_USER }}
+          key: ${{ secrets.AZURE_VM_SSH_KEY }}
+          script: |
+            set -e
+            cd ~/online-judge
+            git pull origin main
+            npm install
+            cd packages/worker && npm install
+            pm2 restart all --update-env
+            pm2 status
